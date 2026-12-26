@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.RectF
@@ -25,6 +26,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
@@ -54,6 +56,7 @@ class FloatingChessService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var analysisJob: Job? = null
     private var badgeClearJob: Job? = null
+    private var scanLoopJob: Job? = null
 
     private var arrowLayer: ArrowOverlayView? = null
     private var controlBar: LinearLayout? = null
@@ -73,11 +76,14 @@ class FloatingChessService : Service() {
     private var showThreatArrow: Boolean = true
     private var hintOnlyMode: Boolean = false
     private var calibrateOutline: Boolean = false
+    private var autoScanActive: Boolean = true
 
     private var board = ChessBoard.fromFen(ChessBoard.START_FEN)
     private val playedMoves = mutableListOf<String>()
     private var previousBestCp: Int? = null
     private var isMinimized = false
+    private var lastFrameSigs: DoubleArray? = null
+    private var lastFrameBusy = false
 
     override fun onCreate() {
         super.onCreate()
@@ -88,6 +94,7 @@ class FloatingChessService : Service() {
         createArrowLayer()
         createControlBar()
         createCalibratePanel()
+        startScreenScanLoop()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -125,6 +132,7 @@ class FloatingChessService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        scanLoopJob?.cancel()
         analysisJob?.cancel()
         badgeClearJob?.cancel()
         scope.cancel()
@@ -136,16 +144,159 @@ class FloatingChessService : Service() {
         super.onDestroy()
     }
 
+    private fun startScreenScanLoop() {
+        scanLoopJob?.cancel()
+        scanLoopJob = scope.launch {
+            while (isActive) {
+                delay(1100L)
+                if (!autoScanActive || isMinimized || lastFrameBusy) continue
+                val reader = ScreenReaderService.instance ?: continue
+                lastFrameBusy = true
+                reader.captureScreen { bmp ->
+                    if (bmp == null) {
+                        lastFrameBusy = false
+                        return@captureScreen
+                    }
+                    scope.launch(Dispatchers.Default) {
+                        try {
+                            processFrameForMove(bmp)
+                        } finally {
+                            bmp.recycle()
+                            lastFrameBusy = false
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun autoAlignFromScreen() {
+        val reader = ScreenReaderService.instance
+        if (reader == null) {
+            infoText?.text = "Önce ayarlardan Satranç Koç Erişilebilirlik iznini aç."
+            return
+        }
+        infoText?.text = "Ekran taranıyor..."
+        reader.captureScreen { bmp ->
+            if (bmp == null) {
+                infoText?.text = "Ekran görüntüsü alınamadı (izin veya engel)."
+                return@captureScreen
+            }
+            scope.launch(Dispatchers.Default) {
+                val detected = BoardAutoDetector.detectBoard(bmp)
+                val sigs = if (detected != null) computeSquareSignatures(bmp, detected) else null
+                bmp.recycle()
+                withContext(Dispatchers.Main) {
+                    if (detected != null) {
+                        boardLeft = detected.left
+                        boardTop = detected.top
+                        boardSize = detected.width()
+                        saveBoardBounds()
+                        applyBoardBounds()
+                        lastFrameSigs = sigs
+                        infoText?.text = "✓ Tahta otomatik hizalandı! Canlı takip açık."
+                    } else {
+                        infoText?.text = "Tahta bulunamadı, ⊞ ile elle hizalayın."
+                    }
+                }
+            }
+        }
+    }
+
+    /** Önceki kare ile 64 hücrenin farkını karşılaştırıp yasal hamleyi otomatik uygular */
+    private suspend fun processFrameForMove(bmp: Bitmap) {
+        val rect = RectF(boardLeft, boardTop, boardLeft + boardSize, boardTop + boardSize)
+        if (rect.width() < 100f || rect.right > bmp.width + 40 || rect.bottom > bmp.height + 40) return
+
+        val currSigs = computeSquareSignatures(bmp, rect)
+        val prevSigs = lastFrameSigs
+        if (prevSigs == null) {
+            lastFrameSigs = currSigs
+            return
+        }
+
+        val diffs = (0 until 64).map { idx ->
+            idx to abs(currSigs[idx] - prevSigs[idx])
+        }.sortedByDescending { it.second }
+
+        val topChanged = diffs.filter { it.second > 16.0 }
+        if (topChanged.size < 2) return
+
+        val flipped = arrowLayer?.flipped ?: false
+        fun idxToBoardCoords(screenIdx: Int): Pair<Int, Int> {
+            val sr = screenIdx / 8
+            val sc = screenIdx % 8
+            return if (flipped) (7 - sr) to (7 - sc) else sr to sc
+        }
+
+        // En çok değişen 2–4 kareden yasal hamle bul
+        val candidateSquares = topChanged.take(4).map { idxToBoardCoords(it.first) }
+        var matchedMove: MoveInfo? = null
+        outer@ for (from in candidateSquares) {
+            if (!board.isOwnPiece(from.first, from.second)) continue
+            for (to in candidateSquares) {
+                if (from == to) continue
+                val test = board.copy()
+                val info = test.tryMakeLegalMove(from.first, from.second, to.first, to.second)
+                if (info != null) {
+                    matchedMove = info
+                    break@outer
+                }
+            }
+        }
+
+        if (matchedMove != null) {
+            val m = matchedMove
+            val applied = board.tryMakeLegalMove(m.fromRow, m.fromCol, m.toRow, m.toCol)
+            if (applied != null) {
+                playedMoves.add(applied.uci)
+                lastFrameSigs = currSigs
+                withContext(Dispatchers.Main) {
+                    analyzeCurrentPosition(playedMoveUci = applied.uci)
+                }
+            }
+        }
+    }
+
+    private fun computeSquareSignatures(bmp: Bitmap, rect: RectF): DoubleArray {
+        val sigs = DoubleArray(64)
+        val sqW = rect.width() / 8f
+        val sqH = rect.height() / 8f
+        for (r in 0 until 8) {
+            for (c in 0 until 8) {
+                val x0 = (rect.left + c * sqW + sqW * 0.22f).toInt().coerceIn(0, bmp.width - 1)
+                val x1 = (rect.left + c * sqW + sqW * 0.78f).toInt().coerceIn(x0 + 1, bmp.width)
+                val y0 = (rect.top + r * sqH + sqH * 0.22f).toInt().coerceIn(0, bmp.height - 1)
+                val y1 = (rect.top + r * sqH + sqH * 0.78f).toInt().coerceIn(y0 + 1, bmp.height)
+
+                var sum = 0.0
+                var count = 0
+                val stepX = ((x1 - x0) / 6).coerceAtLeast(1)
+                val stepY = ((y1 - y0) / 6).coerceAtLeast(1)
+                var y = y0
+                while (y < y1) {
+                    var x = x0
+                    while (x < x1) {
+                        val p = bmp.getPixel(x, y)
+                        sum += (Color.red(p) * 0.299 + Color.green(p) * 0.587 + Color.blue(p) * 0.114)
+                        count++
+                        x += stepX
+                    }
+                    y += stepY
+                }
+                sigs[r * 8 + c] = if (count > 0) sum / count else 0.0
+            }
+        }
+        return sigs
+    }
+
     private fun loadBoardBounds() {
         val dm = resources.displayMetrics
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         val defaultSize = dm.widthPixels.toFloat()
-        val defaultLeft = 0f
-        val defaultTop = (dm.heightPixels - defaultSize) / 2f + dp(18)
-
         boardSize = prefs.getFloat(KEY_BOARD_SIZE, defaultSize)
-        boardLeft = prefs.getFloat(KEY_BOARD_LEFT, defaultLeft)
-        boardTop = prefs.getFloat(KEY_BOARD_TOP, defaultTop)
+        boardLeft = prefs.getFloat(KEY_BOARD_LEFT, 0f)
+        boardTop = prefs.getFloat(KEY_BOARD_TOP, (dm.heightPixels - defaultSize) / 2f + dp(18))
     }
 
     private fun saveBoardBounds() {
@@ -173,7 +324,7 @@ class FloatingChessService : Service() {
 
         val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_compass)
-            .setContentTitle("Satranç Koç v2 Aktif")
+            .setContentTitle("Satranç Koç Aktif")
             .setContentText("Tarz: ${currentStyle.titleTr} • ${tempoMode.titleTr}")
             .addAction(0, "Kapat", stopPending)
             .setOngoing(true)
@@ -250,17 +401,28 @@ class FloatingChessService : Service() {
 
         val accTv = TextView(this).apply {
             text = "  Sen %100 | Rakip %100  "
-            textSize = 10.5f
+            textSize = 10f
             setTextColor(Color.parseColor("#CBD5E1"))
         }
         accuracyText = accTv
         row.addView(accTv)
 
+        row.addView(makeChip("⊙") { autoAlignFromScreen() })
         row.addView(makeChip("⊞") {
             calibrateOutline = !calibrateOutline
             arrowLayer?.showBoardOutline = calibrateOutline
             calibratePanel?.visibility = if (calibrateOutline) View.VISIBLE else View.GONE
             arrowLayer?.invalidate()
+        })
+        row.addView(makeChip("⟲") {
+            board = ChessBoard.fromFen(ChessBoard.START_FEN)
+            playedMoves.clear()
+            lastFrameSigs = null
+            accuracyTracker.reset()
+            previousBestCp = null
+            arrowLayer?.badges = emptyList()
+            accuracyText?.text = "  Sen %100 | Rakip %100  "
+            analyzeCurrentPosition(playedMoveUci = null)
         })
         row.addView(makeChip("⇅") {
             arrowLayer?.flipped = !(arrowLayer?.flipped ?: false)
@@ -272,7 +434,8 @@ class FloatingChessService : Service() {
         bar.addView(row)
 
         val info = TextView(this).apply {
-            text = "${tempoMode.titleTr} • ${if (targetElo <= 0) "Tam Güç" else "$targetElo Elo"} • ⊞ ile tahtaya hizala"
+            val accStatus = if (ScreenReaderService.isConnected()) "Ekran okuyucu hazır • ⊙ otomatik hizala" else "Erişilebilirlik izni kapalı!"
+            text = "${tempoMode.titleTr} • $accStatus"
             textSize = 10f
             setTextColor(Color.parseColor("#94A3B8"))
             setPadding(dp(2), dp(2), dp(2), 0)
@@ -311,7 +474,6 @@ class FloatingChessService : Service() {
         windowManager.addView(bubble, bParams)
     }
 
-    /** Izgarayı tahtaya tam oturtmak için alt kalibrasyon çubuğu */
     private fun createCalibratePanel() {
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -360,6 +522,7 @@ class FloatingChessService : Service() {
             setPadding(dp(10), dp(4), dp(8), dp(4))
             setOnClickListener {
                 saveBoardBounds()
+                lastFrameSigs = null
                 calibrateOutline = false
                 arrowLayer?.showBoardOutline = false
                 panel.visibility = View.GONE
@@ -375,8 +538,8 @@ class FloatingChessService : Service() {
         return TextView(this).apply {
             text = label
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setPadding(dp(6), dp(4), dp(6), dp(4))
             setOnClickListener { onClick() }
         }
     }
