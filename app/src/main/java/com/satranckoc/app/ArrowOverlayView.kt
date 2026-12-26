@@ -23,10 +23,6 @@ data class SquareBadge(
     val badge: MoveBadge
 )
 
-/**
- * Ekranın üstünde tahta olmadan, sadece renkli okları, taşın sağ üstündeki
- * değerlendirme rozetini (!!, ★, ??) ve ince denge çubuğunu çizen şeffaf katman.
- */
 class ArrowOverlayView(context: Context) : View(context) {
 
     var boardBounds: RectF = RectF()
@@ -53,7 +49,6 @@ class ArrowOverlayView(context: Context) : View(context) {
             invalidate()
         }
 
-    /** Beyaz perspektifinde santipiyon puanı (Eval Bar için) */
     var evalCp: Int = 0
         set(value) {
             field = value
@@ -79,7 +74,11 @@ class ArrowOverlayView(context: Context) : View(context) {
     private val outlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 5f
-        color = Color.parseColor("#CC00E676")
+        color = Color.parseColor("#EE00E676")
+    }
+    private val cornerDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.parseColor("#FF00E676")
     }
     private val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val badgeBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -92,12 +91,13 @@ class ArrowOverlayView(context: Context) : View(context) {
         textAlign = Paint.Align.CENTER
         isFakeBoldText = true
     }
-    private val evalBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#D01E293B") }
+    private val evalBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#D81E293B") }
     private val evalWhitePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#F1F5F9") }
+    private val evalPillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#E60F172A") }
     private val evalTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
         textAlign = Paint.Align.CENTER
-        textSize = 22f
+        textSize = 24f
         isFakeBoldText = true
     }
 
@@ -109,8 +109,9 @@ class ArrowOverlayView(context: Context) : View(context) {
         val sqH = boardBounds.height() / 8f
         if (sqW <= 0f || sqH <= 0f) return
 
-        // Kalibrasyon çerçevesi
+        // Kalibrasyon ızgarası + 4 köşe noktası
         if (showBoardOutline) {
+            outlinePaint.strokeWidth = 5f
             canvas.drawRect(boardBounds, outlinePaint)
             outlinePaint.strokeWidth = 2f
             for (i in 1..7) {
@@ -119,13 +120,17 @@ class ArrowOverlayView(context: Context) : View(context) {
                 canvas.drawLine(x, boardBounds.top, x, boardBounds.bottom, outlinePaint)
                 canvas.drawLine(boardBounds.left, y, boardBounds.right, y, outlinePaint)
             }
-            outlinePaint.strokeWidth = 5f
+            val dotR = 11f
+            canvas.drawCircle(boardBounds.left, boardBounds.top, dotR, cornerDotPaint)
+            canvas.drawCircle(boardBounds.right, boardBounds.top, dotR, cornerDotPaint)
+            canvas.drawCircle(boardBounds.left, boardBounds.bottom, dotR, cornerDotPaint)
+            canvas.drawCircle(boardBounds.right, boardBounds.bottom, dotR, cornerDotPaint)
         }
 
-        // İnce Eval Bar (tahtanın sol kenarına yapışık)
+        // Eval Bar (tahtanın sol kenarına yapışık, ekran dışına taşmayan etiketli)
         if (showEvalBar) {
-            val barW = (sqW * 0.16f).coerceIn(10f, 20f)
-            val left = (boardBounds.left - barW - 6f).coerceAtLeast(4f)
+            val barW = 12f
+            val left = (boardBounds.left + 4f).coerceAtLeast(6f)
             val rect = RectF(left, boardBounds.top, left + barW, boardBounds.bottom)
             canvas.drawRoundRect(rect, 6f, 6f, evalBgPaint)
             val clamped = evalCp.coerceIn(-800, 800)
@@ -133,10 +138,18 @@ class ArrowOverlayView(context: Context) : View(context) {
             val whiteHeight = rect.height() * whiteRatio
             val whiteRect = RectF(rect.left, rect.bottom - whiteHeight, rect.right, rect.bottom)
             canvas.drawRoundRect(whiteRect, 6f, 6f, evalWhitePaint)
-            canvas.drawText(evalLabel, rect.centerX(), (rect.top - 8f).coerceAtLeast(24f), evalTextPaint)
+
+            val textW = evalTextPaint.measureText(evalLabel)
+            val pillLeft = (left + barW + 6f).coerceAtLeast(24f)
+            val pillTop = (rect.top - 36f).coerceAtLeast(20f)
+            val pillRect = RectF(pillLeft, pillTop, pillLeft + textW + 20f, pillTop + 34f)
+            canvas.drawRoundRect(pillRect, 10f, 10f, evalPillPaint)
+            val fm = evalTextPaint.fontMetrics
+            val baseline = pillRect.centerY() - (fm.ascent + fm.descent) / 2f
+            canvas.drawText(evalLabel, pillRect.centerX(), baseline, evalTextPaint)
         }
 
-        // Oklar (seçili stilin oku + opsiyonel ince kırmızı tehdit oku)
+        // Oklar
         for (arrow in arrows) {
             val f = ChessBoard.squareToCoords(arrow.fromSq) ?: continue
             val t = ChessBoard.squareToCoords(arrow.toSq) ?: continue
@@ -147,7 +160,7 @@ class ArrowOverlayView(context: Context) : View(context) {
             drawArrow(canvas, fx, fy, tx, ty, arrow.color, sqW * arrow.strokeRatio)
         }
 
-        // Taşların sağ üst köşesindeki renkli rozetler (!!, !, ★, ✓, ?!, ?, ??)
+        // Taşların sağ üstündeki renkli rozetler
         for (sb in badges) {
             val c = ChessBoard.squareToCoords(sb.square) ?: continue
             val col = if (flipped) 7 - c.second else c.second
