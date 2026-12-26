@@ -46,6 +46,15 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        val prefs = getSharedPreferences(FloatingChessService.PREFS_NAME, MODE_PRIVATE)
+        selectedElo = prefs.getInt("elo", 1800)
+        val savedStyleIdx = prefs.getInt("style_idx", 0).coerceIn(0, PlayStyle.entries.lastIndex)
+        val savedTempoIdx = prefs.getInt("tempo_idx", 2).coerceIn(0, TempoMode.entries.lastIndex)
+        val savedPlatformIdx = prefs.getInt("platform_idx", 0).coerceIn(0, ChessPlatform.entries.lastIndex)
+        val savedUsername = prefs.getString("username", "") ?: ""
+        val savedThreat = prefs.getBoolean("show_threat", true)
+        val savedHint = prefs.getBoolean("hint_mode", false)
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED
@@ -65,14 +74,14 @@ class MainActivity : AppCompatActivity() {
         scroll.addView(root)
 
         root.addView(TextView(this).apply {
-            text = "♞ Satranç Koç v2.0"
+            text = "♞ Satranç Koç v2.1"
             textSize = 26f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
         })
 
         root.addView(TextView(this).apply {
-            text = "Tahtasız canlı oklar • 7 oyun tarzı • Elo & Tempo • İstatistikler"
+            text = "Kayıtlı profil • Hizalanabilir ızgara • 7 tarz • Elo & Tempo"
             textSize = 13f
             setTextColor(Color.parseColor("#94A3B8"))
             gravity = Gravity.CENTER
@@ -97,17 +106,16 @@ class MainActivity : AppCompatActivity() {
         }
         controlCard.addView(permBtn, matchWrap(18))
 
-        // Elo Ayarı
         eloLabel = TextView(this).apply {
-            text = "Hedef Elo: $selectedElo"
+            text = if (selectedElo <= 0) "Hedef Elo: Tam Güç (Sınırsız)" else "Hedef Elo: $selectedElo"
             textSize = 14f
             setTextColor(Color.WHITE)
         }
         controlCard.addView(eloLabel)
 
         val eloSeek = SeekBar(this).apply {
-            max = 22 // 800..3000 (3000 = Tam Güç)
-            progress = 10
+            max = 22
+            progress = if (selectedElo <= 0) 22 else ((selectedElo - 800) / 100).coerceIn(0, 22)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                     val valElo = 800 + progress * 100
@@ -120,7 +128,6 @@ class MainActivity : AppCompatActivity() {
         }
         controlCard.addView(eloSeek, matchWrap(16))
 
-        // Oynama Tarzı
         controlCard.addView(label("Oynama Tarzı (Tek Ok):"))
         val styleSpinner = Spinner(this).apply {
             adapter = ArrayAdapter(
@@ -128,10 +135,10 @@ class MainActivity : AppCompatActivity() {
                 android.R.layout.simple_spinner_dropdown_item,
                 PlayStyle.entries.map { "${it.titleTr} — ${it.shortHint}" }
             )
+            setSelection(savedStyleIdx)
         }
         controlCard.addView(styleSpinner, matchWrap(14))
 
-        // Tempo Modu
         controlCard.addView(label("Tempo Modu (Düşünme Hızı):"))
         val tempoSpinner = Spinner(this).apply {
             adapter = ArrayAdapter(
@@ -139,21 +146,21 @@ class MainActivity : AppCompatActivity() {
                 android.R.layout.simple_spinner_dropdown_item,
                 TempoMode.entries.map { "${it.titleTr} (${it.moveTimeMs} ms)" }
             )
-            setSelection(2)
+            setSelection(savedTempoIdx)
         }
         controlCard.addView(tempoSpinner, matchWrap(12))
 
         val threatCb = CheckBox(this).apply {
             text = "Ciddi tehditlerde ince kırmızı ok göster"
             setTextColor(Color.parseColor("#CBD5E1"))
-            isChecked = true
+            isChecked = savedThreat
         }
         controlCard.addView(threatCb)
 
         val hintCb = CheckBox(this).apply {
             text = "İpucu modu (oku gizle, sadece metin/değerlendirme)"
             setTextColor(Color.parseColor("#CBD5E1"))
-            isChecked = false
+            isChecked = savedHint
         }
         controlCard.addView(hintCb, matchWrap(16))
 
@@ -168,6 +175,14 @@ class MainActivity : AppCompatActivity() {
                 }
                 selectedStyle = PlayStyle.entries[styleSpinner.selectedItemPosition]
                 selectedTempo = TempoMode.entries[tempoSpinner.selectedItemPosition]
+
+                prefs.edit()
+                    .putInt("elo", selectedElo)
+                    .putInt("style_idx", styleSpinner.selectedItemPosition)
+                    .putInt("tempo_idx", tempoSpinner.selectedItemPosition)
+                    .putBoolean("show_threat", threatCb.isChecked)
+                    .putBoolean("hint_mode", hintCb.isChecked)
+                    .apply()
 
                 val svc = Intent(this@MainActivity, FloatingChessService::class.java).apply {
                     putExtra(FloatingChessService.EXTRA_ELO, selectedElo)
@@ -193,10 +208,10 @@ class MainActivity : AppCompatActivity() {
         controlCard.addView(stopBtn, matchWrap(0))
         root.addView(controlCard, matchWrap(24))
 
-        // --- PROFİL, İSTATİSTİK VE SON MAÇLAR KARTI ---
+        // --- KAYITLI PROFİL, İSTATİSTİK VE SON MAÇLAR ---
         val statsCard = cardLayout()
         statsCard.addView(TextView(this).apply {
-            text = "Profil, İstatistikler ve Son Maçlar"
+            text = "Profilim, İstatistikler ve Son Maçlar"
             textSize = 16f
             setTextColor(Color.WHITE)
             setPadding(0, 0, 0, 12)
@@ -208,11 +223,13 @@ class MainActivity : AppCompatActivity() {
                 android.R.layout.simple_spinner_dropdown_item,
                 ChessPlatform.entries.map { it.label }
             )
+            setSelection(savedPlatformIdx)
         }
         statsCard.addView(platformSpinner, matchWrap(10))
 
         val usernameInput = EditText(this).apply {
-            hint = "Kullanıcı adını yaz (örn: magnuscarlsen)"
+            hint = "Kullanıcı adını yaz (otomatik kaydedilir)"
+            setText(savedUsername)
             setHintTextColor(Color.parseColor("#64748B"))
             setTextColor(Color.WHITE)
             setSingleLine(true)
@@ -220,7 +237,7 @@ class MainActivity : AppCompatActivity() {
         statsCard.addView(usernameInput, matchWrap(12))
 
         val fetchBtn = Button(this).apply {
-            text = "İstatistikleri ve Maçları Getir"
+            text = "Profilimi Kaydet ve Güncelle"
             setBackgroundColor(Color.parseColor("#2563EB"))
             setTextColor(Color.WHITE)
         }
@@ -238,13 +255,8 @@ class MainActivity : AppCompatActivity() {
         }
         statsCard.addView(matchesContainer)
 
-        fetchBtn.setOnClickListener {
-            val platform = ChessPlatform.entries[platformSpinner.selectedItemPosition]
-            val user = usernameInput.text.toString().trim()
-            if (user.isEmpty()) {
-                Toast.makeText(this, "Lütfen kullanıcı adı girin.", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
-            }
+        fun loadProfile(platform: ChessPlatform, user: String) {
+            if (user.isEmpty()) return
             statsOutput.text = "Yükleniyor..."
             matchesContainer.removeAllViews()
             scope.launch {
@@ -278,8 +290,27 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        fetchBtn.setOnClickListener {
+            val platform = ChessPlatform.entries[platformSpinner.selectedItemPosition]
+            val user = usernameInput.text.toString().trim()
+            if (user.isEmpty()) {
+                Toast.makeText(this, "Lütfen kullanıcı adı girin.", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            prefs.edit()
+                .putInt("platform_idx", platformSpinner.selectedItemPosition)
+                .putString("username", user)
+                .apply()
+            loadProfile(platform, user)
+        }
+
         root.addView(statsCard, matchWrap(0))
         setContentView(scroll)
+
+        // Kayıtlı kullanıcı adı varsa açılışta otomatik yükle
+        if (savedUsername.isNotEmpty()) {
+            loadProfile(ChessPlatform.entries[savedPlatformIdx], savedUsername)
+        }
     }
 
     override fun onResume() {
