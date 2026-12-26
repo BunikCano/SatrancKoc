@@ -8,8 +8,8 @@ import android.app.Service
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.RectF
 import android.graphics.drawable.GradientDrawable
-import android.os.Build
 import android.os.IBinder
 import android.util.TypedValue
 import android.view.Gravity
@@ -24,6 +24,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
@@ -32,55 +33,82 @@ class FloatingChessService : Service() {
 
     companion object {
         const val ACTION_STOP = "com.satranckoc.app.ACTION_STOP"
-        private const val CHANNEL_ID = "satranc_koc_overlay"
-        private const val NOTIF_ID = 1001
+        const val EXTRA_ELO = "extra_elo"
+        const val EXTRA_STYLE = "extra_style"
+        const val EXTRA_TEMPO = "extra_tempo"
+        const val EXTRA_SHOW_THREAT = "extra_show_threat"
+        const val EXTRA_HINT_MODE = "extra_hint_mode"
+        private const val CHANNEL_ID = "satranc_koc_v2"
+        private const val NOTIF_ID = 2001
     }
 
     private lateinit var windowManager: WindowManager
     private lateinit var engine: StockfishEngine
     private val coach = ChessCoachAnalyzer()
+    private val styleEngine = PlayStyleEngine()
+    private val accuracyTracker = AccuracyTracker()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var analysisJob: Job? = null
+    private var badgeClearJob: Job? = null
 
-    private var rootContainer: LinearLayout? = null
+    private var arrowLayer: ArrowOverlayView? = null
+    private var controlBar: LinearLayout? = null
     private var bubbleView: TextView? = null
-    private var expandedView: LinearLayout? = null
-    private var boardView: FloatingBoardView? = null
-    private var topLinesView: TextView? = null
-    private var gradeBadgeView: TextView? = null
-    private var coachTextView: TextView? = null
-    private var threatTextView: TextView? = null
-    private var layoutParams: WindowManager.LayoutParams? = null
+    private var accuracyText: TextView? = null
+    private var stylePill: TextView? = null
+    private var infoText: TextView? = null
+    private var barParams: WindowManager.LayoutParams? = null
+
+    private var targetElo: Int = 1800
+    private var currentStyle: PlayStyle = PlayStyle.DEFAULT
+    private var tempoMode: TempoMode = TempoMode.RAPID
+    private var showThreatArrow: Boolean = true
+    private var hintOnlyMode: Boolean = false
+    private var calibrateOutline: Boolean = false
 
     private var board = ChessBoard.fromFen(ChessBoard.START_FEN)
-    private val historyStack = ArrayDeque<String>()
+    private val playedMoves = mutableListOf<String>()
     private var previousBestCp: Int? = null
-    private var previousTopMove: String? = null
+    private var lastRecommended: StyledRecommendation? = null
     private var isMinimized = false
-    private var alphaLevel = 0
-    private val alphaLevels = floatArrayOf(0.92f, 0.72f, 0.50f)
 
     override fun onCreate() {
         super.onCreate()
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         engine = StockfishEngine(this)
         startForegroundWithNotification()
-        createOverlayUi()
-
-        scope.launch {
-            val ok = engine.start()
-            if (ok) {
-                runAnalysis(playedMove = null)
-            } else {
-                coachTextView?.text = "Stockfish motoru başlatılamadı. APK'nın ARM64/ARMv7 ile derlendiğinden emin olun."
-            }
-        }
+        createArrowLayer()
+        createControlBar()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             stopSelf()
             return START_NOT_STICKY
+        }
+        intent?.let {
+            targetElo = it.getIntExtra(EXTRA_ELO, targetElo)
+            val styleName = it.getStringExtra(EXTRA_STYLE)
+            if (styleName != null) {
+                currentStyle = PlayStyle.entries.firstOrNull { s -> s.name == styleName } ?: currentStyle
+            }
+            val tempoName = it.getStringExtra(EXTRA_TEMPO)
+            if (tempoName != null) {
+                tempoMode = TempoMode.entries.firstOrNull { t -> t.name == tempoName } ?: tempoMode
+            }
+            showThreatArrow = it.getBooleanExtra(EXTRA_SHOW_THREAT, showThreatArrow)
+            hintOnlyMode = it.getBooleanExtra(EXTRA_HINT_MODE, hintOnlyMode)
+        }
+
+        stylePill?.text = currentStyle.titleTr
+        scope.launch {
+            val ok = engine.start()
+            if (ok) {
+                engine.configureElo(targetElo)
+                analyzeCurrentPosition(playedMoveUci = null)
+            } else {
+                infoText?.text = "Stockfish başlatılamadı."
+            }
         }
         return START_STICKY
     }
@@ -89,24 +117,18 @@ class FloatingChessService : Service() {
 
     override fun onDestroy() {
         analysisJob?.cancel()
+        badgeClearJob?.cancel()
         scope.cancel()
         engine.close()
-        rootContainer?.let {
-            try {
-                windowManager.removeView(it)
-            } catch (_: Exception) {
-            }
-        }
+        arrowLayer?.let { runCatching { windowManager.removeView(it) } }
+        controlBar?.let { runCatching { windowManager.removeView(it) } }
+        bubbleView?.let { runCatching { windowManager.removeView(it) } }
         super.onDestroy()
     }
 
     private fun startForegroundWithNotification() {
         val mgr = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        val channel = NotificationChannel(
-            CHANNEL_ID,
-            "Satranç Koç Yüzen Tahta",
-            NotificationManager.IMPORTANCE_LOW
-        )
+        val channel = NotificationChannel(CHANNEL_ID, "Satranç Koç v2", NotificationManager.IMPORTANCE_LOW)
         mgr.createNotificationChannel(channel)
 
         val stopIntent = Intent(this, FloatingChessService::class.java).apply { action = ACTION_STOP }
@@ -114,10 +136,11 @@ class FloatingChessService : Service() {
             this, 0, stopIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+
         val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_compass)
-            .setContentTitle("Satranç Koç Aktif")
-            .setContentText("Şeffaf analiz tahtası ekranın üzerinde çalışıyor.")
+            .setContentTitle("Satranç Koç v2 Aktif")
+            .setContentText("Tarz: ${currentStyle.titleTr} • ${tempoMode.titleTr}")
             .addAction(0, "Kapat", stopPending)
             .setOngoing(true)
             .build()
@@ -125,7 +148,33 @@ class FloatingChessService : Service() {
         startForeground(NOTIF_ID, notification)
     }
 
-    private fun createOverlayUi() {
+    /** Tıklama geçiren, tahtasız tam ekran şeffaf ok katmanı */
+    private fun createArrowLayer() {
+        val dm = resources.displayMetrics
+        val size = (dm.widthPixels * 0.94f)
+        val left = (dm.widthPixels - size) / 2f
+        val top = (dm.heightPixels - size) / 2f
+
+        val layer = ArrowOverlayView(this).apply {
+            boardBounds = RectF(left, top, left + size, top + size)
+            showBoardOutline = calibrateOutline
+        }
+
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        )
+        arrowLayer = layer
+        windowManager.addView(layer, lp)
+    }
+
+    /** Ekranın üstünde sürüklenebilir ince kontrol & doğruluk çubuğu */
+    private fun createControlBar() {
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -133,21 +182,84 @@ class FloatingChessService : Service() {
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            x = 24
-            y = 140
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = dp(42)
         }
-        layoutParams = params
+        barParams = params
 
-        val root = LinearLayout(this).apply {
+        val bar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                cornerRadius = dp(16).toFloat()
+                setColor(Color.parseColor("#E6141821"))
+                setStroke(dp(1), Color.parseColor("#55FFFFFF"))
+            }
+            setPadding(dp(10), dp(6), dp(10), dp(6))
         }
-        rootContainer = root
 
-        // 1. Baloncuk Modu
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        val styleBtn = TextView(this).apply {
+            text = currentStyle.titleTr
+            textSize = 11.5f
+            setTextColor(Color.WHITE)
+            background = GradientDrawable().apply {
+                cornerRadius = dp(10).toFloat()
+                setColor(Color.parseColor("#33FFFFFF"))
+            }
+            setPadding(dp(8), dp(3), dp(8), dp(3))
+            setOnClickListener {
+                val all = PlayStyle.entries
+                val nextIdx = (all.indexOf(currentStyle) + 1) % all.size
+                currentStyle = all[nextIdx]
+                text = currentStyle.titleTr
+                analyzeCurrentPosition(playedMoveUci = null)
+            }
+        }
+        stylePill = styleBtn
+        row.addView(styleBtn)
+
+        val accTv = TextView(this).apply {
+            text = "  Sen %100 | Rakip %100  "
+            textSize = 10.5f
+            setTextColor(Color.parseColor("#CBD5E1"))
+        }
+        accuracyText = accTv
+        row.addView(accTv)
+
+        row.addView(makeChip("⊞") {
+            calibrateOutline = !calibrateOutline
+            arrowLayer?.showBoardOutline = calibrateOutline
+            arrowLayer?.invalidate()
+        })
+        row.addView(makeChip("⇅") {
+            arrowLayer?.flipped = !(arrowLayer?.flipped ?: false)
+        })
+        row.addView(makeChip("−") { setMinimized(true) })
+        row.addView(makeChip("✕") { stopSelf() })
+
+        attachDragListener(row, bar)
+        bar.addView(row)
+
+        val info = TextView(this).apply {
+            text = "${tempoMode.titleTr} • ${if (targetElo <= 0) "Tam Güç" else "$targetElo Elo"} • Analiz hazır"
+            textSize = 10f
+            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(dp(2), dp(3), dp(2), 0)
+        }
+        infoText = info
+        bar.addView(info)
+
+        controlBar = bar
+        windowManager.addView(bar, params)
+
+        // Küçültülmüş baloncuk
         val bubble = TextView(this).apply {
             text = "♞"
-            textSize = 26f
+            textSize = 24f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
@@ -158,127 +270,44 @@ class FloatingChessService : Service() {
             visibility = View.GONE
             setOnClickListener { setMinimized(false) }
         }
-        attachDragListener(bubble)
+        attachDragListener(bubble, bubble)
         bubbleView = bubble
-        root.addView(bubble, LinearLayout.LayoutParams(dp(54), dp(54)))
-
-        // 2. Genişletilmiş Mini Panel
-        val panelWidth = dp(270)
-        val panel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            alpha = alphaLevels[alphaLevel]
-            background = GradientDrawable().apply {
-                cornerRadius = dp(14).toFloat()
-                setColor(Color.parseColor("#F0141821"))
-                setStroke(dp(1), Color.parseColor("#44FFFFFF"))
-            }
-            setPadding(dp(8), dp(6), dp(8), dp(8))
+        val bParams = WindowManager.LayoutParams(
+            dp(50), dp(50),
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = dp(12)
+            y = dp(120)
         }
-        expandedView = panel
-
-        // Üst Taşıma & Kontrol Çubuğu
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(2), dp(2), dp(2), dp(6))
-        }
-        val title = TextView(this).apply {
-            text = "Satranç Koç"
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-        }
-        header.addView(title, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        header.addView(makeIconBtn("↩") { undoMove() })
-        header.addView(makeIconBtn("⇅") {
-            boardView?.flipped = !(boardView?.flipped ?: false)
-        })
-        header.addView(makeIconBtn("◐") {
-            alphaLevel = (alphaLevel + 1) % alphaLevels.size
-            expandedView?.alpha = alphaLevels[alphaLevel]
-        })
-        header.addView(makeIconBtn("⟲") { resetBoard() })
-        header.addView(makeIconBtn("−") { setMinimized(true) })
-        header.addView(makeIconBtn("✕") { stopSelf() })
-        attachDragListener(header)
-        panel.addView(header)
-
-        // Mini Tahta
-        val boardSize = panelWidth - dp(16)
-        val bView = FloatingBoardView(this).apply {
-            board = this@FloatingChessService.board
-            onSquareTapped = { r, c -> handleSquareTap(r, c) }
-        }
-        boardView = bView
-        panel.addView(bView, LinearLayout.LayoutParams(boardSize, boardSize))
-
-        // MultiPV 3 Özet Satırı
-        val topLines = TextView(this).apply {
-            setTextColor(Color.parseColor("#E2E8F0"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            setPadding(dp(2), dp(6), dp(2), dp(2))
-            text = "Analiz hazırlanıyor..."
-        }
-        topLinesView = topLines
-        panel.addView(topLines)
-
-        // Sınıflandırma Rozeti
-        val gradeBadge = TextView(this).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            setTextColor(Color.parseColor("#66BB6A"))
-            setPadding(dp(2), dp(2), dp(2), dp(1))
-            visibility = View.GONE
-        }
-        gradeBadgeView = gradeBadge
-        panel.addView(gradeBadge)
-
-        // Stratejik Açıklama
-        val coachText = TextView(this).apply {
-            setTextColor(Color.parseColor("#CBD5E1"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            setPadding(dp(2), dp(1), dp(2), dp(2))
-            text = "Taşlara dokunarak hamleyi işaretleyin."
-        }
-        coachTextView = coachText
-        panel.addView(coachText)
-
-        // Tehdit Uyarısı
-        val threatText = TextView(this).apply {
-            setTextColor(Color.parseColor("#FF8A80"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            setPadding(dp(2), dp(1), dp(2), dp(1))
-            visibility = View.GONE
-        }
-        threatTextView = threatText
-        panel.addView(threatText)
-
-        root.addView(panel, LinearLayout.LayoutParams(panelWidth, LinearLayout.LayoutParams.WRAP_CONTENT))
-        windowManager.addView(root, params)
+        windowManager.addView(bubble, bParams)
     }
 
-    private fun makeIconBtn(label: String, onClick: () -> Unit): TextView {
+    private fun makeChip(label: String, onClick: () -> Unit): TextView {
         return TextView(this).apply {
             text = label
-            setTextColor(Color.parseColor("#E2E8F0"))
+            setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            gravity = Gravity.CENTER
-            setPadding(dp(6), dp(2), dp(6), dp(2))
+            setPadding(dp(7), dp(2), dp(7), dp(2))
             setOnClickListener { onClick() }
         }
     }
 
-    private fun attachDragListener(target: View) {
-        var initialX = 0
-        var initialY = 0
+    private fun attachDragListener(handle: View, targetView: View) {
+        var initX = 0
+        var initY = 0
         var touchX = 0f
         var touchY = 0f
         var moved = false
 
-        target.setOnTouchListener { v, event ->
-            val lp = layoutParams ?: return@setOnTouchListener false
+        handle.setOnTouchListener { v, event ->
+            val lp = targetView.layoutParams as? WindowManager.LayoutParams ?: return@setOnTouchListener false
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
-                    initialX = lp.x
-                    initialY = lp.y
+                    initX = lp.x
+                    initY = lp.y
                     touchX = event.rawX
                     touchY = event.rawY
                     moved = false
@@ -288,9 +317,9 @@ class FloatingChessService : Service() {
                     val dx = (event.rawX - touchX).toInt()
                     val dy = (event.rawY - touchY).toInt()
                     if (abs(dx) > 6 || abs(dy) > 6) moved = true
-                    lp.x = initialX + dx
-                    lp.y = initialY + dy
-                    windowManager.updateViewLayout(rootContainer, lp)
+                    lp.x = initX + dx
+                    lp.y = initY + dy
+                    windowManager.updateViewLayout(targetView, lp)
                     true
                 }
                 MotionEvent.ACTION_UP -> {
@@ -302,165 +331,90 @@ class FloatingChessService : Service() {
         }
     }
 
-    private fun setMinimized(minimize: Boolean) {
-        isMinimized = minimize
-        expandedView?.visibility = if (minimize) View.GONE else View.VISIBLE
-        bubbleView?.visibility = if (minimize) View.VISIBLE else View.GONE
+    private fun setMinimized(min: Boolean) {
+        isMinimized = min
+        controlBar?.visibility = if (min) View.GONE else View.VISIBLE
+        arrowLayer?.visibility = if (min) View.GONE else View.VISIBLE
+        bubbleView?.visibility = if (min) View.VISIBLE else View.GONE
     }
 
-    private fun handleSquareTap(row: Int, col: Int) {
-        val bv = boardView ?: return
-        val selected = bv.selectedSquare
-        if (selected == null) {
-            if (board.isOwnPiece(row, col)) {
-                bv.selectedSquare = row to col
-                bv.invalidate()
-            }
-            return
-        }
-
-        if (selected == (row to col)) {
-            bv.selectedSquare = null
-            bv.invalidate()
-            return
-        }
-
-        if (board.isOwnPiece(row, col)) {
-            bv.selectedSquare = row to col
-            bv.invalidate()
-            return
-        }
-
-        val prevFen = board.toFen()
-        val moved = board.tryMakeLegalMove(selected.first, selected.second, row, col)
-        if (moved != null) {
-            historyStack.addLast(prevFen)
-            bv.selectedSquare = null
-            bv.lastMoveFrom = selected
-            bv.lastMoveTo = row to col
-            bv.board = board
-            runAnalysis(playedMove = moved.uci)
-        } else {
-            bv.selectedSquare = null
-            bv.invalidate()
-        }
-    }
-
-    private fun undoMove() {
-        val prev = historyStack.removeLastOrNull() ?: return
-        board = ChessBoard.fromFen(prev)
-        boardView?.apply {
-            selectedSquare = null
-            lastMoveFrom = null
-            lastMoveTo = null
-            this.board = this@FloatingChessService.board
-        }
-        previousBestCp = null
-        previousTopMove = null
-        runAnalysis(playedMove = null)
-    }
-
-    private fun resetBoard() {
-        historyStack.clear()
-        board = ChessBoard.fromFen(ChessBoard.START_FEN)
-        boardView?.apply {
-            selectedSquare = null
-            lastMoveFrom = null
-            lastMoveTo = null
-            arrows = emptyList()
-            this.board = this@FloatingChessService.board
-        }
-        previousBestCp = null
-        previousTopMove = null
-        runAnalysis(playedMove = null)
-    }
-
-    private fun runAnalysis(playedMove: String?) {
+    private fun analyzeCurrentPosition(playedMoveUci: String?) {
         analysisJob?.cancel()
-        val currentFen = board.toFen()
-        val snapshotBoard = board.copy()
-        val prevBestCp = previousBestCp
-        val prevBestMove = previousTopMove
-
-        topLinesView?.text = "Stockfish düşünüyor..."
+        val snapBoard = board.copy()
+        val fen = snapBoard.toFen()
+        val prevBest = previousBestCp
 
         analysisJob = scope.launch {
-            val lines = engine.analyze(currentFen, moveTimeMs = 650, multiPv = 3)
+            val lines = engine.analyze(fen, moveTimeMs = tempoMode.moveTimeMs, multiPv = tempoMode.multiPv)
             if (lines.isEmpty()) return@launch
 
-            // Rakibin bir sonraki hamle tehdidi için tarafı çevrilmiş hızlı kontrol
-            val threatBoard = snapshotBoard.copy().apply {
+            val rec = styleEngine.pickMove(snapBoard, lines, currentStyle, playedMoves) ?: return@launch
+            lastRecommended = rec
+
+            val threatBoard = snapBoard.copy().apply {
                 sideToMove = if (sideToMove == 'w') 'b' else 'w'
                 enPassant = "-"
             }
-            val opponentLines = if (!snapshotBoard.isInCheck(snapshotBoard.sideToMove == 'w')) {
-                engine.analyze(threatBoard.toFen(), moveTimeMs = 280, multiPv = 1)
-            } else {
-                emptyList()
-            }
+            val oppLine = if (showThreatArrow && !snapBoard.isInCheck(snapBoard.sideToMove == 'w')) {
+                engine.analyze(threatBoard.toFen(), moveTimeMs = (tempoMode.moveTimeMs / 2).coerceAtLeast(100), multiPv = 1).firstOrNull()
+            } else null
 
             withContext(Dispatchers.Main) {
-                // MultiPV 3 satırlarını yazdır
-                val summary = lines.take(3).joinToString("  |  ") { line ->
-                    "#${line.rank} ${line.moveUci} (${line.formattedScore()})"
-                }
-                topLinesView?.text = summary
-
-                // Oklar: Yeşil (#1), Mavi (#2), Kehribar (#3), Kırmızı (Tehdit)
-                val newArrows = mutableListOf<BoardArrow>()
-                val arrowColors = listOf(
-                    Color.parseColor("#D900E676"),
-                    Color.parseColor("#BF42A5F5"),
-                    Color.parseColor("#B3FFCA28")
-                )
-                lines.take(3).forEachIndexed { idx, pv ->
-                    if (pv.moveUci.length >= 4) {
-                        newArrows.add(
-                            BoardArrow(
-                                pv.moveUci.substring(0, 2),
-                                pv.moveUci.substring(2, 4),
-                                arrowColors[idx],
-                                if (idx == 0) 0.14f else 0.09f
-                            )
-                        )
-                    }
-                }
-
-                // Hamle sınıflandırması
-                if (playedMove != null && prevBestCp != null) {
-                    val (grade, detail) = coach.classifyMove(
-                        bestCpBefore = prevBestCp,
-                        currentBestOpponentCp = lines.firstOrNull()?.normalizedCp(),
-                        moveWasBest = playedMove == prevBestMove
-                    )
-                    gradeBadgeView?.apply {
-                        text = "${grade.label} • $detail"
-                        setTextColor(grade.colorHex)
-                        visibility = View.VISIBLE
-                    }
-                } else {
-                    gradeBadgeView?.visibility = View.GONE
-                }
-
-                // Stratejik açıklama (#1 önerilen hamle için)
                 val bestLine = lines.first()
-                coachTextView?.text = "Öneri: ${coach.explainMove(snapshotBoard, bestLine)}"
+                val newArrows = mutableListOf<OverlayArrow>()
 
-                // Rakip tehdit analizi
-                val (threatMsg, tFrom, tTo) = coach.detectOpponentThreat(threatBoard, opponentLines.firstOrNull())
-                if (threatMsg != null) {
-                    threatTextView?.text = threatMsg
-                    threatTextView?.visibility = View.VISIBLE
-                    if (tFrom != null && tTo != null) {
-                        newArrows.add(BoardArrow(tFrom, tTo, Color.parseColor("#CCFF1744"), 0.11f))
-                    }
-                } else {
-                    threatTextView?.visibility = View.GONE
+                val uci = rec.pvLine.moveUci
+                if (uci.length >= 4 && !hintOnlyMode) {
+                    newArrows.add(OverlayArrow(uci.substring(0, 2), uci.substring(2, 4), currentStyle.arrowColor, 0.14f))
                 }
 
-                boardView?.arrows = newArrows
+                // İnce kırmızı tehdit oku (sadece ciddi tehdit varsa)
+                val (threatMsg, tFrom, tTo) = if (showThreatArrow) {
+                    coach.detectOpponentThreat(threatBoard, oppLine)
+                } else Triple(null, null, null)
+
+                if (tFrom != null && tTo != null && threatMsg != null) {
+                    newArrows.add(OverlayArrow(tFrom, tTo, Color.parseColor("#B3FF1744"), 0.08f))
+                }
+
+                // Eval Bar (Beyaz perspektifine normalize et)
+                val whitePerspectiveCp = if (snapBoard.sideToMove == 'w') bestLine.normalizedCp() else -bestLine.normalizedCp()
+                arrowLayer?.evalCp = whitePerspectiveCp
+                arrowLayer?.evalLabel = bestLine.formattedScore()
+                arrowLayer?.arrows = newArrows
+
+                // Yapılan hamle varsa doğruluk yüzdesi & taşın üstüne renkli rozet
+                if (playedMoveUci != null && playedMoveUci.length >= 4 && prevBest != null) {
+                    val playedCp = -bestLine.normalizedCp()
+                    val cpLoss = (prevBest - playedCp).coerceAtLeast(0)
+                    val wasMoverWhite = snapBoard.sideToMove == 'b'
+                    accuracyTracker.recordMove(wasMoverWhite, cpLoss)
+                    accuracyText?.text = "  Sen %${accuracyTracker.whiteAccuracy()} | Rakip %${accuracyTracker.blackAccuracy()}  "
+
+                    val badge = styleEngine.badgeForCpLoss(cpLoss, playedCp > prevBest + 80)
+                    arrowLayer?.badges = listOf(SquareBadge(playedMoveUci.substring(2, 4), badge))
+
+                    badgeClearJob?.cancel()
+                    if (tempoMode.badgeDurationMs > 0L) {
+                        badgeClearJob = scope.launch {
+                            delay(tempoMode.badgeDurationMs)
+                            arrowLayer?.badges = emptyList()
+                        }
+                    }
+                }
+
+                // Bilgi satırı (Kurşun/Yıldırım'da minimal)
+                val openingPrefix = rec.openingName?.let { "$it • " } ?: ""
+                infoText?.text = if (tempoMode.showCoachText) {
+                    "${openingPrefix}${rec.pvLine.moveUci} — ${rec.noteTr}"
+                } else {
+                    "${openingPrefix}${rec.pvLine.moveUci} (${bestLine.formattedScore()})"
+                }
+                if (threatMsg != null && tempoMode.showCoachText) {
+                    infoText?.text = "${infoText?.text}\n⚠ $threatMsg"
+                }
+
                 previousBestCp = bestLine.normalizedCp()
-                previousTopMove = bestLine.moveUci
             }
         }
     }
