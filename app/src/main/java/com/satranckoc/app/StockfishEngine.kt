@@ -18,14 +18,13 @@ data class PvLine(
     val scoreCp: Int?,
     val scoreMate: Int?
 ) {
-    /** Beyaz/mevcut taraf perspektifinde okunabilir puan */
     fun formattedScore(): String {
         if (scoreMate != null) {
             return if (scoreMate > 0) "M$scoreMate" else "-M${kotlin.math.abs(scoreMate)}"
         }
-        val cp = scoreCp ?: return "0.00"
+        val cp = scoreCp ?: return "0.0"
         val value = cp / 100.0
-        return if (value >= 0) String.format("+%.2f", value) else String.format("%.2f", value)
+        return if (value >= 0) String.format("+%.1f", value) else String.format("%.1f", value)
     }
 
     fun normalizedCp(): Int {
@@ -67,7 +66,7 @@ class StockfishEngine(private val context: Context) {
                 waitFor("uciok")
                 sendRaw("setoption name Threads value 2")
                 sendRaw("setoption name Hash value 32")
-                sendRaw("setoption name MultiPV value 3")
+                sendRaw("setoption name MultiPV value 5")
                 sendRaw("isready")
                 waitFor("readyok")
                 started = true
@@ -78,10 +77,37 @@ class StockfishEngine(private val context: Context) {
         }
     }
 
+    /**
+     * Elo = 0 -> Tam Güç (Sınırsız).
+     * 1320–3190 arası -> UCI_LimitStrength + UCI_Elo.
+     * 1320 altı -> Skill Level ölçeklemesi.
+     */
+    suspend fun configureElo(targetElo: Int) = withContext(Dispatchers.IO) {
+        lock.withLock {
+            if (!started) return@withLock
+            try {
+                if (targetElo <= 0 || targetElo >= 3000) {
+                    sendRaw("setoption name UCI_LimitStrength value false")
+                    sendRaw("setoption name Skill Level value 20")
+                } else if (targetElo >= 1320) {
+                    sendRaw("setoption name UCI_LimitStrength value true")
+                    sendRaw("setoption name UCI_Elo value ${targetElo.coerceIn(1320, 3190)}")
+                } else {
+                    sendRaw("setoption name UCI_LimitStrength value false")
+                    val skill = ((targetElo - 500) / 100).coerceIn(0, 8)
+                    sendRaw("setoption name Skill Level value $skill")
+                }
+                sendRaw("isready")
+                waitFor("readyok")
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     suspend fun analyze(
         fen: String,
-        moveTimeMs: Int = 700,
-        multiPv: Int = 3
+        moveTimeMs: Int = 500,
+        multiPv: Int = 5
     ): List<PvLine> = withContext(Dispatchers.IO) {
         lock.withLock {
             if (!started) return@withLock emptyList()
@@ -139,16 +165,12 @@ class StockfishEngine(private val context: Context) {
 
     fun close() {
         lock.withLock {
-            try {
-                sendRaw("quit")
-            } catch (_: Exception) {
-            }
+            try { sendRaw("quit") } catch (_: Exception) {}
             try {
                 reader?.close()
                 writer?.close()
                 process?.destroy()
-            } catch (_: Exception) {
-            }
+            } catch (_: Exception) {}
             reader = null
             writer = null
             process = null
