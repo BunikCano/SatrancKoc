@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- At (Knight) gövde silüeti -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M42,74 L68,74 L68,69 C68,60 72,54 72,46 C72,36 65,30 56,28 L52,24 L49,30 C44,32 39,37 37,43 L34,50 L40,52 L44,46 L48,47 C48,54 41,59 38,68 L38,74 Z" />
+
+    <!-- At kaidesi (alt taban) -->
+    <path
+        android:fillColor="#E2E8F0"
+        android:pathData="M36,76 L72,76 L72,81 L36,81 Z" />
+
+    <!-- Yeşil göz / detay noktası -->
+    <path
+        android:fillColor="#12151C"
+        android:pathData="M47,39m-2,0a2,2 0 1,0 4,0a2,2 0 1,0 -4,0" />
+
+    <!-- Sağ üstte yeşil koç oku (analiz simgesi) -->
+    <path
+        android:fillColor="#00E676"
+        android:pathData="M68,36 L77,27 L71,27 L71,23 L83,23 L83,35 L79,35 L79,29 L70,38 Z" />
+</vector>
