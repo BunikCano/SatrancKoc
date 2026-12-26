@@ -1,0 +1,9 @@
+<resources>
+    <style name="Theme.SatrancKoc" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="android:colorBackground">#12151C</item>
+        <item name="colorPrimary">#4CAF50</item>
+        <item name="colorSecondary">#42A5F5</item>
+        <item name="android:statusBarColor">#12151C</item>
+        <item name="android:navigationBarColor">#12151C</item>
+    </style>
+</resources>
