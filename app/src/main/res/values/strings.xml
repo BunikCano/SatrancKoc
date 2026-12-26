@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">Satranç Koç</string>
+    <string name="accessibility_desc">Satranç Koç ekran üzerindeki tahtayı hizalamak ve hamleleri analiz etmek için salt okunur ekran görüntüsü alır.</string>
 </resources>
