@@ -38,6 +38,10 @@ class FloatingChessService : Service() {
         const val EXTRA_TEMPO = "extra_tempo"
         const val EXTRA_SHOW_THREAT = "extra_show_threat"
         const val EXTRA_HINT_MODE = "extra_hint_mode"
+        const val PREFS_NAME = "satranc_koc_prefs"
+        private const val KEY_BOARD_LEFT = "board_left"
+        private const val KEY_BOARD_TOP = "board_top"
+        private const val KEY_BOARD_SIZE = "board_size"
         private const val CHANNEL_ID = "satranc_koc_v2"
         private const val NOTIF_ID = 2001
     }
@@ -53,11 +57,15 @@ class FloatingChessService : Service() {
 
     private var arrowLayer: ArrowOverlayView? = null
     private var controlBar: LinearLayout? = null
+    private var calibratePanel: LinearLayout? = null
     private var bubbleView: TextView? = null
     private var accuracyText: TextView? = null
     private var stylePill: TextView? = null
     private var infoText: TextView? = null
-    private var barParams: WindowManager.LayoutParams? = null
+
+    private var boardLeft = 0f
+    private var boardTop = 0f
+    private var boardSize = 0f
 
     private var targetElo: Int = 1800
     private var currentStyle: PlayStyle = PlayStyle.DEFAULT
@@ -69,16 +77,17 @@ class FloatingChessService : Service() {
     private var board = ChessBoard.fromFen(ChessBoard.START_FEN)
     private val playedMoves = mutableListOf<String>()
     private var previousBestCp: Int? = null
-    private var lastRecommended: StyledRecommendation? = null
     private var isMinimized = false
 
     override fun onCreate() {
         super.onCreate()
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         engine = StockfishEngine(this)
+        loadBoardBounds()
         startForegroundWithNotification()
         createArrowLayer()
         createControlBar()
+        createCalibratePanel()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -122,8 +131,33 @@ class FloatingChessService : Service() {
         engine.close()
         arrowLayer?.let { runCatching { windowManager.removeView(it) } }
         controlBar?.let { runCatching { windowManager.removeView(it) } }
+        calibratePanel?.let { runCatching { windowManager.removeView(it) } }
         bubbleView?.let { runCatching { windowManager.removeView(it) } }
         super.onDestroy()
+    }
+
+    private fun loadBoardBounds() {
+        val dm = resources.displayMetrics
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        val defaultSize = dm.widthPixels.toFloat()
+        val defaultLeft = 0f
+        val defaultTop = (dm.heightPixels - defaultSize) / 2f + dp(18)
+
+        boardSize = prefs.getFloat(KEY_BOARD_SIZE, defaultSize)
+        boardLeft = prefs.getFloat(KEY_BOARD_LEFT, defaultLeft)
+        boardTop = prefs.getFloat(KEY_BOARD_TOP, defaultTop)
+    }
+
+    private fun saveBoardBounds() {
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+            .putFloat(KEY_BOARD_LEFT, boardLeft)
+            .putFloat(KEY_BOARD_TOP, boardTop)
+            .putFloat(KEY_BOARD_SIZE, boardSize)
+            .apply()
+    }
+
+    private fun applyBoardBounds() {
+        arrowLayer?.boardBounds = RectF(boardLeft, boardTop, boardLeft + boardSize, boardTop + boardSize)
     }
 
     private fun startForegroundWithNotification() {
@@ -148,17 +182,12 @@ class FloatingChessService : Service() {
         startForeground(NOTIF_ID, notification)
     }
 
-    /** Tıklama geçiren, tahtasız tam ekran şeffaf ok katmanı */
     private fun createArrowLayer() {
-        val dm = resources.displayMetrics
-        val size = (dm.widthPixels * 0.94f)
-        val left = (dm.widthPixels - size) / 2f
-        val top = (dm.heightPixels - size) / 2f
-
         val layer = ArrowOverlayView(this).apply {
-            boardBounds = RectF(left, top, left + size, top + size)
             showBoardOutline = calibrateOutline
         }
+        arrowLayer = layer
+        applyBoardBounds()
 
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -169,11 +198,9 @@ class FloatingChessService : Service() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         )
-        arrowLayer = layer
         windowManager.addView(layer, lp)
     }
 
-    /** Ekranın üstünde sürüklenebilir ince kontrol & doğruluk çubuğu */
     private fun createControlBar() {
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -183,18 +210,17 @@ class FloatingChessService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = dp(42)
+            y = dp(10)
         }
-        barParams = params
 
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
                 cornerRadius = dp(16).toFloat()
-                setColor(Color.parseColor("#E6141821"))
+                setColor(Color.parseColor("#E8141821"))
                 setStroke(dp(1), Color.parseColor("#55FFFFFF"))
             }
-            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setPadding(dp(10), dp(5), dp(10), dp(5))
         }
 
         val row = LinearLayout(this).apply {
@@ -233,6 +259,7 @@ class FloatingChessService : Service() {
         row.addView(makeChip("⊞") {
             calibrateOutline = !calibrateOutline
             arrowLayer?.showBoardOutline = calibrateOutline
+            calibratePanel?.visibility = if (calibrateOutline) View.VISIBLE else View.GONE
             arrowLayer?.invalidate()
         })
         row.addView(makeChip("⇅") {
@@ -245,10 +272,10 @@ class FloatingChessService : Service() {
         bar.addView(row)
 
         val info = TextView(this).apply {
-            text = "${tempoMode.titleTr} • ${if (targetElo <= 0) "Tam Güç" else "$targetElo Elo"} • Analiz hazır"
+            text = "${tempoMode.titleTr} • ${if (targetElo <= 0) "Tam Güç" else "$targetElo Elo"} • ⊞ ile tahtaya hizala"
             textSize = 10f
             setTextColor(Color.parseColor("#94A3B8"))
-            setPadding(dp(2), dp(3), dp(2), 0)
+            setPadding(dp(2), dp(2), dp(2), 0)
         }
         infoText = info
         bar.addView(info)
@@ -256,7 +283,6 @@ class FloatingChessService : Service() {
         controlBar = bar
         windowManager.addView(bar, params)
 
-        // Küçültülmüş baloncuk
         val bubble = TextView(this).apply {
             text = "♞"
             textSize = 24f
@@ -285,12 +311,72 @@ class FloatingChessService : Service() {
         windowManager.addView(bubble, bParams)
     }
 
+    /** Izgarayı tahtaya tam oturtmak için alt kalibrasyon çubuğu */
+    private fun createCalibratePanel() {
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            y = dp(76)
+        }
+
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            background = GradientDrawable().apply {
+                cornerRadius = dp(16).toFloat()
+                setColor(Color.parseColor("#EE0F172A"))
+                setStroke(dp(1), Color.parseColor("#CC00E676"))
+            }
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+        }
+
+        val step = 12f
+        panel.addView(makeChip("◀") { boardLeft -= step; applyBoardBounds() })
+        panel.addView(makeChip("▶") { boardLeft += step; applyBoardBounds() })
+        panel.addView(makeChip("▲") { boardTop -= step; applyBoardBounds() })
+        panel.addView(makeChip("▼") { boardTop += step; applyBoardBounds() })
+        panel.addView(makeChip("−") {
+            boardSize = (boardSize - 16f).coerceAtLeast(240f)
+            boardLeft += 8f
+            boardTop += 8f
+            applyBoardBounds()
+        })
+        panel.addView(makeChip("+") {
+            boardSize += 16f
+            boardLeft -= 8f
+            boardTop -= 8f
+            applyBoardBounds()
+        })
+        panel.addView(TextView(this).apply {
+            text = "✓ Kaydet"
+            setTextColor(Color.parseColor("#00E676"))
+            textSize = 12f
+            setPadding(dp(10), dp(4), dp(8), dp(4))
+            setOnClickListener {
+                saveBoardBounds()
+                calibrateOutline = false
+                arrowLayer?.showBoardOutline = false
+                panel.visibility = View.GONE
+                arrowLayer?.invalidate()
+            }
+        })
+
+        calibratePanel = panel
+        windowManager.addView(panel, params)
+    }
+
     private fun makeChip(label: String, onClick: () -> Unit): TextView {
         return TextView(this).apply {
             text = label
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setPadding(dp(7), dp(2), dp(7), dp(2))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
             setOnClickListener { onClick() }
         }
     }
@@ -335,6 +421,7 @@ class FloatingChessService : Service() {
         isMinimized = min
         controlBar?.visibility = if (min) View.GONE else View.VISIBLE
         arrowLayer?.visibility = if (min) View.GONE else View.VISIBLE
+        if (min) calibratePanel?.visibility = View.GONE
         bubbleView?.visibility = if (min) View.VISIBLE else View.GONE
     }
 
@@ -349,7 +436,6 @@ class FloatingChessService : Service() {
             if (lines.isEmpty()) return@launch
 
             val rec = styleEngine.pickMove(snapBoard, lines, currentStyle, playedMoves) ?: return@launch
-            lastRecommended = rec
 
             val threatBoard = snapBoard.copy().apply {
                 sideToMove = if (sideToMove == 'w') 'b' else 'w'
@@ -368,7 +454,6 @@ class FloatingChessService : Service() {
                     newArrows.add(OverlayArrow(uci.substring(0, 2), uci.substring(2, 4), currentStyle.arrowColor, 0.14f))
                 }
 
-                // İnce kırmızı tehdit oku (sadece ciddi tehdit varsa)
                 val (threatMsg, tFrom, tTo) = if (showThreatArrow) {
                     coach.detectOpponentThreat(threatBoard, oppLine)
                 } else Triple(null, null, null)
@@ -377,13 +462,11 @@ class FloatingChessService : Service() {
                     newArrows.add(OverlayArrow(tFrom, tTo, Color.parseColor("#B3FF1744"), 0.08f))
                 }
 
-                // Eval Bar (Beyaz perspektifine normalize et)
                 val whitePerspectiveCp = if (snapBoard.sideToMove == 'w') bestLine.normalizedCp() else -bestLine.normalizedCp()
                 arrowLayer?.evalCp = whitePerspectiveCp
                 arrowLayer?.evalLabel = bestLine.formattedScore()
                 arrowLayer?.arrows = newArrows
 
-                // Yapılan hamle varsa doğruluk yüzdesi & taşın üstüne renkli rozet
                 if (playedMoveUci != null && playedMoveUci.length >= 4 && prevBest != null) {
                     val playedCp = -bestLine.normalizedCp()
                     val cpLoss = (prevBest - playedCp).coerceAtLeast(0)
@@ -403,7 +486,6 @@ class FloatingChessService : Service() {
                     }
                 }
 
-                // Bilgi satırı (Kurşun/Yıldırım'da minimal)
                 val openingPrefix = rec.openingName?.let { "$it • " } ?: ""
                 infoText?.text = if (tempoMode.showCoachText) {
                     "${openingPrefix}${rec.pvLine.moveUci} — ${rec.noteTr}"
