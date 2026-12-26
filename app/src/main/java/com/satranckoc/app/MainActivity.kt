@@ -32,6 +32,7 @@ import kotlinx.coroutines.launch
 class MainActivity : AppCompatActivity() {
 
     private lateinit var permissionStatus: TextView
+    private lateinit var accessibilityStatus: TextView
     private lateinit var eloLabel: TextView
     private lateinit var statsOutput: TextView
     private lateinit var matchesContainer: LinearLayout
@@ -74,37 +75,54 @@ class MainActivity : AppCompatActivity() {
         scroll.addView(root)
 
         root.addView(TextView(this).apply {
-            text = "♞ Satranç Koç v2.1"
+            text = "♞ Satranç Koç"
             textSize = 26f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
         })
 
         root.addView(TextView(this).apply {
-            text = "Kayıtlı profil • Hizalanabilir ızgara • 7 tarz • Elo & Tempo"
+            text = "Erişilebilirlik ekran okuyucu • Otomatik hizalama • 7 tarz"
             textSize = 13f
             setTextColor(Color.parseColor("#94A3B8"))
             gravity = Gravity.CENTER
-            setPadding(0, 8, 0, 24)
+            setPadding(0, 8, 0, 20)
         })
 
         permissionStatus = TextView(this).apply {
             textSize = 13f
             gravity = Gravity.CENTER
-            setPadding(0, 0, 0, 16)
+            setPadding(0, 0, 0, 6)
         }
         root.addView(permissionStatus)
+
+        accessibilityStatus = TextView(this).apply {
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, 16)
+        }
+        root.addView(accessibilityStatus)
 
         // --- KONTROL KARTI ---
         val controlCard = cardLayout()
 
         val permBtn = Button(this).apply {
-            text = "Üstte Gösterme İznini Aç"
+            text = "1. Üstte Gösterme İznini Aç"
             setOnClickListener {
                 startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
             }
         }
-        controlCard.addView(permBtn, matchWrap(18))
+        controlCard.addView(permBtn, matchWrap(10))
+
+        val accBtn = Button(this).apply {
+            text = "2. Erişilebilirlik Ekran Okumayı Aç"
+            setBackgroundColor(Color.parseColor("#0284C7"))
+            setTextColor(Color.WHITE)
+            setOnClickListener {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            }
+        }
+        controlCard.addView(accBtn, matchWrap(18))
 
         eloLabel = TextView(this).apply {
             text = if (selectedElo <= 0) "Hedef Elo: Tam Güç (Sınırsız)" else "Hedef Elo: $selectedElo"
@@ -307,7 +325,6 @@ class MainActivity : AppCompatActivity() {
         root.addView(statsCard, matchWrap(0))
         setContentView(scroll)
 
-        // Kayıtlı kullanıcı adı varsa açılışta otomatik yükle
         if (savedUsername.isNotEmpty()) {
             loadProfile(ChessPlatform.entries[savedPlatformIdx], savedUsername)
         }
@@ -317,11 +334,19 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         val granted = Settings.canDrawOverlays(this)
         permissionStatus.text = if (granted) {
-            "İzin durumu: ✓ Üstte gösterme aktif"
+            "Üstte gösterme: ✓ Aktif"
         } else {
-            "İzin durumu: ✗ Üstte gösterme izni gerekli"
+            "Üstte gösterme: ✗ Gerekli"
         }
         permissionStatus.setTextColor(if (granted) Color.parseColor("#66BB6A") else Color.parseColor("#FFB74D"))
+
+        val accOn = ScreenReaderService.isConnected()
+        accessibilityStatus.text = if (accOn) {
+            "Erişilebilirlik (ekran okuma): ✓ Aktif"
+        } else {
+            "Erişilebilirlik (ekran okuma): ✗ Kapalı"
+        }
+        accessibilityStatus.setTextColor(if (accOn) Color.parseColor("#66BB6A") else Color.parseColor("#FFB74D"))
     }
 
     override fun onDestroy() {
